@@ -1,0 +1,21 @@
+name: platform-eval-jog-sengi-probe
+on:
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  hosted-control:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - run: echo "CONTROL_OK kernel=$(uname -s) arch=$(uname -m) cpus=$(nproc)"
+  jog-probe:
+    runs-on: jog
+    timeout-minutes: 5
+    steps:
+      - run: echo "JOG_PROBE_OK kernel=$(uname -s) arch=$(uname -m) cpus=$(nproc)"
+  sengi-probe:
+    runs-on: sengi-basic-2-ubuntu-2404
+    timeout-minutes: 5
+    steps:
+      - run: echo "SENGI_PROBE_OK kernel=$(uname -s) arch=$(uname -m) cpus=$(nproc)"
