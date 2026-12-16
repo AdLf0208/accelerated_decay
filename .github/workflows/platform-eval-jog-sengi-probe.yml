@@ -1,5 +1,8 @@
 name: platform-eval-jog-sengi-probe
 on:
+  push:
+    branches:
+      - test/platform-eval-jog-sengi-20261216
   workflow_dispatch:
 permissions:
   contents: read
