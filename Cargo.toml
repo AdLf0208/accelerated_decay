@@ -6,7 +6,7 @@
 #
 # Cargo's name and version are not the mod's identity: horizon-mod.toml is.
 name = "accelerateddecay"
-version = "0.2.0"
+version = "0.2.4"
 edition = "2024"
 license = "GPL-3.0-only"
 description = "Accelerated Decay for Horizon: the ready-to-decay leaves of a felled tree are removed at once"

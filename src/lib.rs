@@ -8,9 +8,10 @@
 //!
 //! | Hook | When it runs | What the glue does |
 //! |---|---|---|
-//! | [`Hooks::player_destroyed_block`] | a player's break removed a block, before the drops | opens a merge when the block is a `#minecraft:logs` member, in the acting player's dimension |
+//! | [`Hooks::player_destroyed_block`] | a player's break removed a block, before the drops | opens a merge when the block is a `#minecraft:logs` member, in the acting player's dimension, carrying that player's UUID |
+//! | [`Hooks::block_changed_by`] | any server block change, with its cause | opens the same merge when a `#minecraft:logs` member became a non-log for a non-player cause (explosion, fire, command, a mod) - the player's own break is the hook above and is skipped so its delay is not reset |
 //! | [`Hooks::server_tick`] | start of every running authoritative tick | steps the engine, reading blocks by dimension, and queues the removals it decides |
-//! | [`Hooks::level_tick_post`] | after a level's tick pass, that level in place | writes the queued removals of that dimension (`set_block`, `UPDATE_ALL`) |
+//! | [`Hooks::level_tick_post`] | after a level's tick pass, that level in place | destroys the queued removals of that dimension (`destroy_block` with drops, as upstream breaks each leaf), unless the merge's breaker is dead or gone |
 //!
 //! Reads and writes are split over two hooks for the same reason as in the retired bundle: a
 //! `server_tick` host can read any loaded level, while the write belongs to the level that has
@@ -18,13 +19,13 @@
 use std::sync::{Mutex, MutexGuard};
 
 use mod_api::{
-    self, BlockUpdateFlags, Hooks, HostSide, LevelTickPostEvent, PlayerDestroyedBlockEvent,
-    ServerHost, ServerTickEvent, ServerTickPhase, WorldEpoch,
+    self, BlockChangeCause, BlockChangedByEvent, Hooks, HostSide, LevelHost, LevelTickPostEvent,
+    PlayerDestroyedBlockEvent, ServerHost, ServerTickEvent, ServerTickPhase, WorldEpoch,
 };
 
 pub mod runtime;
 
-use runtime::{Engine, Reader, Removal, Snapshot};
+use runtime::{Breaker, Engine, Reader, Removal, Snapshot, opens_scan};
 
 /// `#minecraft:logs`: the tag the original opens a scan for.
 const LOGS: &str = "minecraft:logs";
@@ -85,7 +86,26 @@ impl Hooks for Mod {
         let dimension = dimension.to_string();
         let mut core = self.core();
         let tick = core.tick;
-        core.engine.on_log_removed(&dimension, event.pos, tick);
+        core.engine
+            .on_log_removed_by_player(&dimension, event.pos, tick, player.uuid());
+    }
+
+    /// A block changed for any cause: when a `#minecraft:logs` member became a
+    /// non-log (an explosion, fire, a command, another mod's machine), open the
+    /// same felled-tree scan the player hook opens. A player's own break is
+    /// skipped: [`Hooks::player_destroyed_block`] already opened that merge, and
+    /// a second anchor at the same position would reset its one-second delay.
+    fn block_changed_by(&self, level: &dyn LevelHost, event: &mut BlockChangedByEvent<'_>) {
+        let old_is_log = level.block_in_tag(event.old.block(), LOGS) == Some(true);
+        let new_is_log = level.block_in_tag(event.new.block(), LOGS) == Some(true);
+        if !opens_scan(old_is_log, new_is_log, breaker(event.cause)) {
+            return;
+        }
+        let dimension = event.dimension.key().id();
+        let mut core = self.core();
+        let tick = core.tick;
+        core.engine
+            .on_log_removed(dimension, [event.pos.x, event.pos.y, event.pos.z], tick);
     }
 
     /// The start of a running authoritative tick: read the neighbourhoods the engine asks for and
@@ -113,9 +133,10 @@ impl Hooks for Mod {
         core.pending.extend(removals);
     }
 
-    /// A level finished its tick pass, with that level in place: replace this dimension's queued
-    /// leaves with air, or with water when the leaf was waterlogged (upstream sets the fluid's
-    /// legacy block). `NEIGHBORS | CLIENTS` is `UPDATE_ALL`, the flags a normal removal uses.
+    /// A level finished its tick pass, with that level in place: destroy this dimension's queued
+    /// leaves as upstream breaks them — `Level.destroyBlock` drops the leaf's loot (empty tool,
+    /// as upstream's `Block.dropResources` call), plays the block-break particles and leaves the
+    /// fluid's legacy block behind (water for a waterlogged leaf, air otherwise).
     fn level_tick_post(&self, host: HostSide<'_>, event: &mut LevelTickPostEvent) {
         let HostSide::Server(host) = host else {
             return;
@@ -123,12 +144,6 @@ impl Hooks for Mod {
         let Some(dimension) = event.level.dimension().id(&*host) else {
             return;
         };
-        let Some(air) = host.block_state_id("minecraft:air") else {
-            return;
-        };
-        // A registry without `minecraft:water` is malformed; fall back to air rather than skip
-        // the removal (the leaf must still go).
-        let water = host.block_state_id("minecraft:water").unwrap_or(air);
         // Take this level's removals out under the lock, then write outside it: a world write
         // asks the game's other hooks, and no lock of ours is held while they run.
         let mut mine = Vec::new();
@@ -143,14 +158,54 @@ impl Hooks for Mod {
                 }
             }
         }
-        let flags = BlockUpdateFlags::NEIGHBORS | BlockUpdateFlags::CLIENTS;
         for removal in mine {
-            let target = if removal.waterlogged { water } else { air };
+            // The write belongs to this pass, but the decision was taken at ServerTickStart: the
+            // cell may hold another block by now. Re-read it and destroy only the leaf the engine
+            // decided on; `destroy_block` itself leaves the live cell's fluid legacy block.
+            let live = read_live(&*host, event.level, removal.pos);
+            let Some(_waterlogged) = runtime::confirm_removal(&removal, live.as_ref()) else {
+                continue;
+            };
+            // A dead or absent breaker breaks nothing (upstream drops the
+            // pending scan; `PlayerRef::destroy_block` refuses the same two
+            // cases). A merge opened by any other cause has no breaker.
+            let breaker = removal.breaker;
+            let alive = breaker_alive(&*host, breaker);
+            if !runtime::breaker_may_break(breaker, alive) {
+                continue;
+            }
             let _ = event
                 .level
-                .set_block(&mut *host, removal.pos, target, flags);
+                .destroy_block(&mut *host, removal.pos, true, None, false);
         }
     }
+}
+
+/// The breaker a `block_changed_by` cause names: a player's own action is
+/// [`Breaker::Player`] (the destroy hook already opens that scan); everything
+/// else - entity, explosion, fire, fluid, piston, natural, command, a mod,
+/// unknown - is [`Breaker::Other`].
+fn breaker(cause: &BlockChangeCause) -> Breaker {
+    match cause {
+        BlockChangeCause::Player { .. } => Breaker::Player,
+        _ => Breaker::Other,
+    }
+}
+
+/// The live state at `pos`, as a [`Snapshot`], for the pre-write re-check.
+fn read_live(host: &dyn ServerHost, level: mod_api::LevelRef, pos: [i32; 3]) -> Option<Snapshot> {
+    let state = level.block_state(host, pos)?;
+    let text = host.block_state_string(state)?;
+    Some(snapshot(&text))
+}
+
+/// The breaker's liveness as the world answers it: the online player with
+/// that UUID, its living handle, and whether that handle is alive.
+/// `Some(true)` alive, `Some(false)` dead, `None` when the merge has no
+/// breaker, the player is no longer online, or the read is unavailable.
+fn breaker_alive(host: &dyn ServerHost, breaker: Option<u128>) -> Option<bool> {
+    let player = host.player(breaker?)?;
+    host.living(player.entity())?.alive(host)
 }
 
 /// The engine's view of the server: a block is read through its dimension's level handle (which
@@ -204,7 +259,9 @@ fn snapshot(text: &str) -> Snapshot {
 
 #[cfg(test)]
 mod tests {
-    use super::snapshot;
+    use super::{breaker, snapshot};
+    use crate::runtime::Breaker;
+    use mod_api::BlockChangeCause;
 
     #[test]
     fn a_ready_waterlogged_leaf_reads_every_property() {
@@ -231,5 +288,27 @@ mod tests {
         assert_eq!(read.distance, 3);
         assert!(read.persistent);
         assert!(!read.waterlogged);
+    }
+
+    #[test]
+    fn a_player_cause_is_the_player_breaker_and_everything_else_is_other() {
+        assert_eq!(
+            breaker(&BlockChangeCause::Player { uuid: 7 }),
+            Breaker::Player
+        );
+        for cause in [
+            BlockChangeCause::Command,
+            BlockChangeCause::Explosion {
+                kind: None,
+                uuid: None,
+            },
+            BlockChangeCause::Fire,
+            BlockChangeCause::Mod {
+                id: "mymod".to_owned(),
+            },
+            BlockChangeCause::Unknown,
+        ] {
+            assert_eq!(breaker(&cause), Breaker::Other, "{cause:?}");
+        }
     }
 }
