@@ -1,79 +1,58 @@
-# Accelerated Decay — Horizon port
+# Accelerated Decay — a Horizon native mod (SDK format)
 
-Speeds up leaf decay: one second after a player fells a log, the ready leaves around it fall at once.
+A port of **Accelerated Decay 21.0.0** (nanite/AcceleratedDecay, original author ErrorMikey) to
+Horizon 26.3, written as one flat SDK package (mod API `0.2`).
 
-## Overview
+One real second after a `#minecraft:logs` block is removed, the leaves around it that are
+already ready to decay (`distance == 7`, not `persistent`) are removed in a single flood fill over
+the 26-neighbour cube, and a waterlogged leaf leaves `minecraft:water` behind. The game's own
+distance machinery still decides which leaves are ready; this mod only stops waiting for the random
+tick. A player's break hears it through `player_destroyed_block`; any other cause (explosion,
+fire, a command, another mod's machine) hears it through `block_changed_by`, so a tree felled by
+anything opens the same scan.
 
-Accelerated Decay is a Minecraft mod by ErrorMikey (published under nanite) that removes ready-to-decay leaves promptly instead of waiting for random ticks.
+If the player who felled the log dies (or leaves) during that one second, the leaves stay: upstream
+drops the pending scan for a dead or absent breaker, and the port refuses each removal while the
+breaker is not alive.
 
-This repository is a clean-room Rust rewrite for Horizon, shipped as one flat `.hmod` package (mod API `0.2`). The Rust lives in `src/`; no upstream blocks, items or assets are carried because the original mod ships none.
+**Licence: GPL-3.0-only** — the jar's `META-INF/neoforge.mods.toml` declares `license = "GPL3"`, so
+the artefact is the authority over the repository's stale MIT text (see `LICENSE-NOTICE.md`).
+Local-only until the licence terms and the maintainer's approval allow publishing
+(`ARCHITECTURE.md` §8 of the campaign).
 
-## Original mod
+## Layout
 
-| | |
-|---|---|
-| Upstream mod | Accelerated Decay 21.0.0 (NeoForge 1.21.1) |
-| Original authors | ErrorMikey (upstream), nanite (Accelerated Decay) |
-| Port author | AdLf0208 |
-| Upstream repository | https://github.com/ErrorMikey/AcceleratedDecay |
-| Project page | [Modrinth](https://modrinth.com/mod/accelerated-decay) |
-| Port kind | Clean-room Rust rewrite; no upstream assets, data or Java source are carried. |
+```text
+accelerateddecay.hmod          # the delivered package (port root, never target/)
+  horizon-mod.toml             # the only manifest: id/version/api/side/capabilities + [native] pins
+  Cargo.toml                   # depends on horizon-mod-api from .horizon/sdk/ (fetched, never shipped)
+  src/lib.rs                   # the one #[mod_api::horizon_mod] impl Hooks (the glue)
+  src/runtime.rs               # the pure engine and its tests — byte-identical to the 0.1.0 file
+  LICENSE, LICENSE-NOTICE.md   # the licence travels inside the package
+  uses.json                    # generated: the SDK surface the sources name
+tools/e2e.sh                   # the in-game scenario (needs a launcher-built game)
+notes.md                       # behaviour, class/tier, gaps, verification, the migration recipe
+```
 
-## Features
+## Build, test, check
 
-- **One-second leaf fall** — one real second (20 ticks) after a `#minecraft:logs` block is broken, ready leaves (`distance == 7`, not `persistent`) are removed in one flood fill over the 26-neighbour cube.
-- **Water-aware** — a waterlogged leaf leaves `minecraft:water` behind; a dry leaf leaves air.
-- **Bounded flood** — per-tick read/removal budgets, retries, a ±24-block search box, a merge cap and an age limit bound pathological modded trees.
-- **Player-triggered** — the scan opens from the `player_destroyed_block` path.
+Hosted only (owner ruling 2026-12-17): the pipeline runs in the author repo's GitHub
+Actions workflow on the `test/github-actions-accelerateddecay` branch; no local cargo.
 
-### Not yet ported
+```sh
+# from the campaign root
+bash ports/tools/gh-slice.sh prepare accelerateddecay   # test branch from main + exact slice bytes + adapted workflow
+bash ports/tools/gh-slice.sh dispatch accelerateddecay --kind full   # prints ROUTE_DECISION and RUN_ID
+bash ports/tools/gh-slice.sh watch-bg accelerateddecay <RUN_ID>
+bash ports/tools/gh-slice.sh await accelerateddecay <RUN_ID>         # blocks on the local status file
+bash ports/tools/gh-slice.sh mirror accelerateddecay <RUN_ID>        # mirrors the text logs and the hmod-package artifact
+```
 
-- **Removal is a plain block set, not a full break** — Horizon has no drop-loot call at this pin, so removed leaves drop nothing and no block-break event fires.
-- **Non-player causes** — removal by other causes is a recorded gap in `notes.md`; only player-caused log removal opens the scan in this tree.
-- **Fluid state beyond water** — only waterlogged leaves are handled specially.
-- No config file (the upstream mod has none).
+The workflow runs `cargo fmt --check`, clippy, the tests, `cargo horizon-mod build` twice
+(byte-identical), `cargo horizon-mod check` / `fits`, and `tools/e2e.sh` (default plus the
+inverted `SELFTEST=1` leg) against the pin read from `horizon-mod.toml`. It also builds the
+game with the launcher and exports it, which is what `tools/e2e.sh` needs
+(`GAME=<launcher-built horizon-client> CTL=<horizon-ctl>`).
 
-## Install
-
-1. Install the [Horizon launcher](https://github.com/horizon-rust/horizon/releases).
-2. Download `accelerateddecay.hmod` from the latest release (or build it below).
-3. Add the package to the instance's mods; the launcher checks the manifest pin.
-
-## Compatibility
-
-- Horizon `0b14f8acfd97fa2c750e42795249dcc981178ca4` + horizon-mixins `e59da9094f0c2fdda6c627fe9eff22dec6a906f0`, Minecraft Java 26.3
-- Mod API `0.2`; package kind `native-mod`; side `both`
-- Package file `accelerateddecay.hmod`; pins are owned by `horizon-mod.toml`.
-
-## Build, test and verification
-
-Validation history is recorded in `VALIDATION.md` and `notes.md`; the campaign runs slice acceptance in hosted GitHub Actions, and the port’s own notes list any remaining in-game gaps for this tree.
-
-For maintainers inspecting a checkout: `cargo test` runs the pure runtime tests; `cargo clippy --all-targets -- -D warnings` and `cargo fmt --check`; `cargo horizon-mod build` produces the `.hmod`, then `cargo horizon-mod check` and `cargo horizon-mod fits --build <pin>`.
-
-Verification record:
-- See `VALIDATION.md` and `notes.md` for the exact compilation, unit and in-game evidence recorded for this tree; the port notes are the authority for gaps.
-
-## Licensing
-
-**Code licence:** GPL-3.0-only — see [`LICENSE`](LICENSE).
-
-**Assets:** None carried: the upstream mod ships no blocks, items, models, textures or lang, so the package contains the clean-room Rust only.
-
-**Attribution / source:** Accelerated Decay was created by ErrorMikey (nanite). The upstream jar declares `license = "GPL3"`; the GPL-3.0-only text and provenance are in `LICENSE` and `LICENSE-NOTICE.md`, and the complete corresponding source is this repository.
-
-**Files:** `LICENSE`, `LICENSE-NOTICE.md`.
-
-## Links and media
-
-- Upstream repository: https://github.com/ErrorMikey/AcceleratedDecay
-- Official Modrinth page: https://modrinth.com/mod/accelerated-decay
-
-**Media policy:** No upstream screenshots or ARR images are copied into this repository; link the official gallery instead or use generated visuals with a recorded licence basis.
-
-## Project guide
-
-- `notes.md` — scope, deviations, gaps and verification traps.
-- `VALIDATION.md` — ladder and in-game evidence per version.
-- `LICENSE-NOTICE.md` — upstream provenance and licence accounting.
-- `REPIN-AUDIT.md` — pin re-cut record.
+There is no `Cargo.lock` in the package on purpose: the crate has no registry dependency of its
+own, and a lock would ship resolved versions the SDK was not built against.
