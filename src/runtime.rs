@@ -35,6 +35,26 @@ use std::collections::{HashSet, VecDeque};
 /// slightly longer in real time than upstream (noted as a deviation).
 pub const MERGE_DELAY: i64 = 20;
 
+/// Who removed a block, as far as opening a scan cares: a player's own break
+/// is [`Breaker::Player`] (the destroy hook already opens that scan), every
+/// other cause - entity, explosion, fire, fluid, piston, natural, command, a
+/// mod, unknown - is [`Breaker::Other`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Breaker {
+    Player,
+    Other,
+}
+
+/// Whether a block change opens a felled-tree scan: a `#minecraft:logs` member
+/// became a non-log (a log replaced by a log, or stripped, removed nothing),
+/// for a cause other than the player's own break - that path already opened a
+/// merge at this position, and a second anchor would reset its one-second
+/// delay.
+#[must_use]
+pub fn opens_scan(old_is_log: bool, new_is_log: bool, breaker: Breaker) -> bool {
+    old_is_log && !new_is_log && breaker == Breaker::Other
+}
+
 // Safety deviations from upstream, kept on purpose: the original scans a due
 // tree in one unlimited pass (no radius, read/removal budget, retry or cap;
 // `AcceleratedDecay.java:84-105`, entry dropped at `:70`). The constants below
@@ -96,9 +116,54 @@ pub trait Reader {
 pub struct Removal {
     pub dimension: String,
     pub pos: [i32; 3],
+    /// The block the decision was taken on: the write is skipped when the
+    /// live cell is no longer this block.
+    pub block: String,
     /// The leaf was waterlogged: the glue leaves `minecraft:water` behind
     /// instead of air (upstream sets the fluid's legacy block).
     pub waterlogged: bool,
+    /// The player whose break opened the merge, when a player opened it: the
+    /// write is cancelled while that player is dead or gone (upstream drops
+    /// the pending scan: `AcceleratedDecay.java:47-50`).
+    pub breaker: Option<u128>,
+}
+
+/// Whether a decided removal may still be written, and with which fluid flag.
+///
+/// The engine decides at `ServerTickStart`, but the write happens after the
+/// level's tick pass, and the world may have changed the cell in between
+/// (another mod, a player, a falling block). Upstream breaks the leaf inside
+/// the same pass; this port must therefore re-check the live state and leave
+/// a cell alone when it no longer holds the decided, still-ready leaf.
+/// `Some(waterlogged)` is the live cell's fluid flag — the value the write
+/// uses, never the possibly stale decision — and `None` means "do not write".
+pub fn confirm_removal(removal: &Removal, live: Option<&Snapshot>) -> Option<bool> {
+    let live = live?;
+    if live.name != removal.block {
+        return None;
+    }
+    if live.persistent || live.distance < 7 {
+        return None;
+    }
+    Some(live.waterlogged)
+}
+
+/// Whether a decided removal may still be written for its breaker: a merge
+/// opened by a player is cancelled while that player is dead or gone
+/// (upstream drops the pending scan: `location.player == null ||
+/// !location.player.isAlive()`, `AcceleratedDecay.java:47-50`; the full-break
+/// route [`PlayerRef::destroy_block`] refuses the same two cases), and a
+/// merge opened by any other cause has no breaker to check.
+///
+/// `alive` is the breaker's liveness as the world answers it: `Some(true)` a
+/// living player, `Some(false)` a dead one, `None` a player who is no longer
+/// online or cannot be read. Only `Some(true)` lets the write happen.
+#[must_use]
+pub fn breaker_may_break(breaker: Option<u128>, alive: Option<bool>) -> bool {
+    match breaker {
+        None => true,
+        Some(_) => alive == Some(true),
+    }
 }
 
 /// The 26 neighbours of a block — `BoundingBox(BlockPos.ZERO).inflatedBy(1)`
@@ -151,6 +216,10 @@ struct Merge {
     retry: Vec<([i32; 3], i64, u8)>,
     /// Set when this pass finished the merge; dropped after the step.
     done: bool,
+    /// The player whose break opened this merge, when a player opened it:
+    /// every removal it decides is cancelled while that player is dead or
+    /// gone.
+    breaker: Option<u128>,
 }
 
 impl Merge {
@@ -175,10 +244,29 @@ impl Engine {
         Engine { merges: Vec::new() }
     }
 
-    /// A member of `#minecraft:logs` was destroyed at `pos` (the caller
-    /// checked the tag). Opens a merge; beyond `MAX_MERGES`, the oldest
-    /// merge is evicted.
+    /// A member of `#minecraft:logs` was destroyed at `pos` by something that
+    /// is not a player (the caller checked the tag). Opens a merge with no
+    /// breaker to check; beyond `MAX_MERGES`, the oldest merge is evicted.
     pub fn on_log_removed(&mut self, dimension: &str, pos: [i32; 3], tick: i64) {
+        self.open_merge(dimension, pos, tick, None);
+    }
+
+    /// A member of `#minecraft:logs` was destroyed at `pos` by `player` (the
+    /// caller checked the tag). Opens a merge whose removals are cancelled
+    /// while that player is dead or gone, as upstream drops the pending scan
+    /// of a dead/absent breaker; beyond `MAX_MERGES`, the oldest merge is
+    /// evicted.
+    pub fn on_log_removed_by_player(
+        &mut self,
+        dimension: &str,
+        pos: [i32; 3],
+        tick: i64,
+        player: u128,
+    ) {
+        self.open_merge(dimension, pos, tick, Some(player));
+    }
+
+    fn open_merge(&mut self, dimension: &str, pos: [i32; 3], tick: i64, breaker: Option<u128>) {
         self.merges
             .retain(|m| m.dimension != dimension || m.origin != pos);
         while self.merges.len() >= MAX_MERGES {
@@ -210,6 +298,7 @@ impl Engine {
             visited: HashSet::from([pos]),
             retry: Vec::new(),
             done: false,
+            breaker,
         });
     }
 
@@ -296,7 +385,9 @@ impl Engine {
                 out.push(Removal {
                     dimension: m.dimension.clone(),
                     pos,
+                    block: snapshot.name,
                     waterlogged: snapshot.waterlogged,
+                    breaker: m.breaker,
                 });
             }
             if reads == 0 || removals == 0 {
@@ -759,5 +850,158 @@ mod tests {
         e.on_log_removed("minecraft:overworld", [0, 0, 0], 0);
         e.on_log_removed("minecraft:overworld", [0, 0, 0], 5);
         assert_eq!(e.merge_count(), 1);
+    }
+
+    fn decided(waterlogged: bool) -> Removal {
+        Removal {
+            dimension: "minecraft:overworld".to_owned(),
+            pos: [4, 70, 4],
+            block: "minecraft:oak_leaves".to_owned(),
+            waterlogged,
+            breaker: None,
+        }
+    }
+
+    fn live(name: &str, distance: i32, persistent: bool, waterlogged: bool) -> Snapshot {
+        Snapshot {
+            name: name.to_owned(),
+            distance,
+            persistent,
+            waterlogged,
+        }
+    }
+
+    #[test]
+    fn a_removal_writes_only_while_the_same_ready_leaf_is_still_there() {
+        let removal = decided(false);
+        assert_eq!(
+            confirm_removal(
+                &removal,
+                Some(&live("minecraft:oak_leaves", 7, false, false))
+            ),
+            Some(false),
+            "the leaf the engine decided on is still there"
+        );
+        assert_eq!(
+            confirm_removal(
+                &removal,
+                Some(&live("minecraft:oak_leaves", 7, false, true))
+            ),
+            Some(true),
+            "the water flag comes from the live cell, not the stale decision"
+        );
+        assert_eq!(
+            confirm_removal(&removal, Some(&live("minecraft:stone", 0, false, false))),
+            None,
+            "a block that replaced the leaf during the tick is left alone"
+        );
+        assert_eq!(
+            confirm_removal(&removal, Some(&live("mymod:birch_leaves", 7, false, false))),
+            None,
+            "another leaf that took the cell is not the decided one"
+        );
+        assert_eq!(
+            confirm_removal(
+                &removal,
+                Some(&live("minecraft:oak_leaves", 7, true, false))
+            ),
+            None,
+            "a leaf that became persistent must not decay"
+        );
+        assert_eq!(
+            confirm_removal(
+                &removal,
+                Some(&live("minecraft:oak_leaves", 3, false, false))
+            ),
+            None,
+            "a leaf whose distance reset is no longer ready"
+        );
+        assert_eq!(
+            confirm_removal(
+                &decided(true),
+                Some(&live("minecraft:oak_leaves", 7, false, false))
+            ),
+            Some(false),
+            "the live cell decides water even when the decision said water"
+        );
+        assert_eq!(confirm_removal(&removal, None), None, "nothing readable");
+    }
+
+    #[test]
+    fn a_log_removed_by_anything_but_a_player_opens_a_scan() {
+        assert!(opens_scan(true, false, Breaker::Other));
+    }
+
+    #[test]
+    fn a_player_break_does_not_open_a_second_scan() {
+        // player_destroyed_block already opened a merge at this position; a
+        // second anchor would reset its one-second delay.
+        assert!(!opens_scan(true, false, Breaker::Player));
+    }
+
+    #[test]
+    fn a_change_that_removed_no_log_opens_nothing() {
+        assert!(
+            !opens_scan(true, true, Breaker::Other),
+            "a log replaced by a log (stripping) removed nothing"
+        );
+        assert!(!opens_scan(false, true, Breaker::Other), "placing a log");
+        assert!(!opens_scan(false, false, Breaker::Other), "not a log");
+    }
+
+    #[test]
+    fn a_player_opened_merge_carries_its_breaker_to_every_removal() {
+        let mut w = TestWorld {
+            blocks: HashMap::new(),
+        };
+        w.leaf([0, 1, 0]);
+        w.waterlogged_leaf([0, 0, 1]);
+        let mut e = Engine::new();
+        e.on_log_removed_by_player("minecraft:overworld", [0, 0, 0], 0, 42);
+        let mut removals = Vec::new();
+        for tick in (MERGE_DELAY + 1)..=(MERGE_DELAY * 3) {
+            removals.extend(e.step(tick, &mut w));
+        }
+        assert_eq!(removals.len(), 2, "both ready leaves are removed");
+        assert!(
+            removals.iter().all(|r| r.breaker == Some(42)),
+            "every removal of a player-opened merge names its breaker"
+        );
+    }
+
+    #[test]
+    fn a_non_player_merge_has_no_breaker() {
+        let mut w = TestWorld {
+            blocks: HashMap::new(),
+        };
+        w.leaf([0, 1, 0]);
+        let mut e = Engine::new();
+        e.on_log_removed("minecraft:overworld", [0, 0, 0], 0);
+        let mut removals = Vec::new();
+        for tick in (MERGE_DELAY + 1)..=(MERGE_DELAY * 3) {
+            removals.extend(e.step(tick, &mut w));
+        }
+        assert_eq!(removals.len(), 1);
+        assert_eq!(removals[0].breaker, None, "no player opened this merge");
+    }
+
+    #[test]
+    fn a_dead_or_absent_breaker_cancels_the_write() {
+        assert!(
+            !breaker_may_break(Some(42), Some(false)),
+            "a dead player breaks nothing"
+        );
+        assert!(
+            !breaker_may_break(Some(42), None),
+            "a player who is gone (or unreadable) breaks nothing"
+        );
+        assert!(
+            breaker_may_break(Some(42), Some(true)),
+            "a living player keeps the write"
+        );
+        assert!(
+            breaker_may_break(None, None),
+            "a merge opened by anything else has no breaker to check"
+        );
     }
 }
